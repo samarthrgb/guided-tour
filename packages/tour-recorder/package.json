@@ -1,6 +1,6 @@
 {
   "name": "@guided-tour-s4marth/recorder",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "DEV-ONLY: click-to-record guided tour authoring overlay",
   "license": "MIT",
   "author": "DataGenie",

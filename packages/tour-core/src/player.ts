@@ -1,7 +1,7 @@
 import { driver } from 'driver.js';
 import type { DriveStep } from 'driver.js';
 import type { Tour, Step, ThemeOverrides } from './schema.js';
-import { resolveAnchor, waitForAnchor, type AnchorMetaMap } from './resolver.js';
+import { resolveAnchor, type AnchorMetaMap } from './resolver.js';
 import { decodeLocator, resolveLocator, resolveXPath, waitForLocator, type TourLocator } from './locator.js';
 import { showInteractiveStep, teardownInteractiveOverlay, repointInteractiveOverlay } from './interactive.js';
 import { emit } from './telemetry.js';
@@ -87,6 +87,123 @@ export interface PlayerOptions {
    *  it plays. The host owns the semantics; the library just passes tour.context.
    *  Should be idempotent and may return a Promise (e.g. to await a transition). */
   applyContext?: (context: Record<string, unknown>) => void | Promise<void>;
+  /** True while the app is still loading data (e.g. requests in flight). A step
+   *  whose target is not on the page yet keeps waiting while this is true, up to
+   *  MAX_WAIT_MS, instead of falling back early. */
+  isBusy?: () => boolean;
+}
+
+// How long a step waits for its target: longer right after a page change.
+const WAIT_MS = 3000;
+const WAIT_AFTER_NAV_MS = 6000;
+const MAX_WAIT_MS = 15000;
+// A fallback card keeps watching this long for its target, and moves onto it.
+const LATE_TARGET_MS = 15000;
+
+// Things the app opens (menus, dialogs, listboxes, popovers). Used to know what a
+// prepare click opened, so it can be closed again when the tour moves past it.
+const POPUP_SELECTOR =
+  '[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[aria-modal="true"],[data-radix-popper-content-wrapper]';
+
+// driver.js marks the element it highlights as expanded; that says nothing about the app.
+function isExpanded(el: Element): boolean {
+  return el.getAttribute('aria-expanded') === 'true' && el.getAttribute('aria-controls') !== 'driver-popover-content';
+}
+
+// On screen for real: not hidden away (aria-hidden, invisible, faded out) by the app.
+function isShown(el: Element): boolean {
+  if (el.closest('[aria-hidden="true"],[inert]')) return false;
+  const r = el.getBoundingClientRect();
+  if (r.width <= 1 || r.height <= 1) return false;
+  for (let n: Element | null = el; n && n !== document.body; n = n.parentElement) {
+    const cs = window.getComputedStyle(n);
+    if (cs.visibility === 'hidden' || cs.display === 'none' || cs.opacity === '0') return false;
+  }
+  return true;
+}
+
+function isTourNode(el: Element): boolean {
+  return !!el.closest('.driver-popover, [data-tour-interactive]');
+}
+
+function openPopups(): Element[] {
+  return Array.from(document.querySelectorAll(POPUP_SELECTOR)).filter(el => !isTourNode(el) && isShown(el));
+}
+
+// A route as the tour knows it (`$name` for any one segment) against a pathname.
+function routeMatches(route: string, pathname: string): boolean {
+  const want = route.split('?')[0]!.split('/').filter(Boolean);
+  const have = pathname.split('/').filter(Boolean);
+  return want.length === have.length && want.every((w, k) => w.startsWith('$') || w === have[k]);
+}
+
+// Shown when the person leaves the page a step is on: go back to it, or end.
+function showAwayChip(onResume: () => void, onEnd: () => void): () => void {
+  const chip = document.createElement('div');
+  chip.setAttribute('data-tour-interactive', '');
+  chip.setAttribute('role', 'dialog');
+  chip.setAttribute('aria-label', 'Tour paused');
+  Object.assign(chip.style, {
+    position: 'fixed', left: '50%', bottom: '24px', transform: 'translateX(-50%)', zIndex: '100001',
+    display: 'flex', alignItems: 'center', gap: '12px', padding: '10px 14px',
+    background: 'var(--tour-bg, #ffffff)', color: 'var(--tour-text, #0f172a)',
+    border: '1px solid var(--tour-border, rgba(15,23,42,0.08))', borderRadius: 'var(--tour-radius, 14px)',
+    boxShadow: 'var(--tour-shadow, 0 16px 40px rgba(2,6,23,0.28))',
+    fontFamily: 'var(--tour-font, system-ui, sans-serif)', fontSize: '13px',
+  } as Partial<CSSStyleDeclaration>);
+  const text = document.createElement('span');
+  text.textContent = 'The tour is paused here.';
+  const resume = document.createElement('button');
+  resume.type = 'button';
+  resume.textContent = 'Back to the tour';
+  Object.assign(resume.style, {
+    font: 'inherit', fontSize: '12px', fontWeight: '600', cursor: 'pointer', padding: '6px 12px',
+    borderRadius: 'calc(var(--tour-radius, 14px) * 0.5)', border: '1px solid var(--tour-next-bg, #ffffff)',
+    background: 'var(--tour-next-bg, #ffffff)', color: 'var(--tour-next-text, #0f172a)',
+  } as Partial<CSSStyleDeclaration>);
+  const end = document.createElement('button');
+  end.type = 'button';
+  end.textContent = 'End tour';
+  Object.assign(end.style, {
+    font: 'inherit', fontSize: '12px', cursor: 'pointer', border: 'none', background: 'transparent',
+    color: 'var(--tour-muted, #64748b)', textDecoration: 'underline',
+  } as Partial<CSSStyleDeclaration>);
+  resume.onclick = onResume;
+  end.onclick = onEnd;
+  chip.append(text, resume, end);
+  document.body.appendChild(chip);
+  return () => chip.remove();
+}
+
+function reducedMotion(): boolean {
+  try { return window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch { return false; }
+}
+
+// The target once it is on the page with a real box, or null when the wait runs
+// out. The wait extends while the host says it is busy, up to MAX_WAIT_MS.
+async function waitForTarget(
+  find: () => Element | null,
+  baseMs: number,
+  isBusy: (() => boolean) | undefined,
+  stopped: () => boolean,
+): Promise<Element | null> {
+  const start = Date.now();
+  for (;;) {
+    const el = find();
+    if (el && isLaidOut(el)) return el;
+    if (stopped()) return null;
+    const waited = Date.now() - start;
+    if (waited >= MAX_WAIT_MS) return null;
+    if (waited >= baseMs && !isBusy?.()) return null;
+    await waitMs(100);
+  }
+}
+
+/** What a prepare click opened: the opener, and the popup it brought up (if any). */
+interface Opened {
+  anchorId: string;
+  opener: Element;
+  container: Element | null;
 }
 
 function waitMs(ms: number): Promise<void> {
@@ -97,18 +214,31 @@ async function runPrepare(
   step: Step,
   anchorMeta: AnchorMetaMap,
   waitForElement: PlayerOptions['waitForElement'],
+  opened: Opened[],
+  stopped: () => boolean,
 ): Promise<void> {
   if (!step.prepare?.length) return;
 
   for (const action of step.prepare) {
+    if (stopped()) return;
     if (action.action === 'navigate') {
       // Navigation is handled centrally (ensureRoute) so Back can also return to
       // the right page; skip it here to avoid a redundant double-navigate.
       continue;
     } else if (action.action === 'click') {
-      const el = resolveAnchor(action.anchorId, anchorMeta);
-      if (el) (el as HTMLElement).click();
+      const find = () => resolveNow(action.anchorId) ?? resolveAnchor(action.anchorId, anchorMeta);
+      const el = await waitForTarget(find, WAIT_MS, undefined, stopped);
+      if (!el) continue;
+      // Already open (by an earlier step or by the person): clicking would close it.
+      const known = opened.find(o => o.anchorId === action.anchorId && o.opener.isConnected);
+      if (isExpanded(el) || (known && (known.container?.isConnected ?? false))) continue;
+      const before = new Set(openPopups());
+      (el as HTMLElement).click();
       await waitMs(150);
+      const container =
+        openPopups().find(p => !before.has(p)) ??
+        (el.getAttribute('aria-controls') ? document.getElementById(el.getAttribute('aria-controls')!) : null);
+      opened.push({ anchorId: action.anchorId, opener: el, container });
     } else if (action.action === 'wait') {
       if (action.anchorId && waitForElement) {
         const selector = `[data-tour="${CSS.escape(action.anchorId)}"]`;
@@ -117,6 +247,30 @@ async function runPrepare(
         await waitMs(action.timeoutMs ?? 300);
       }
     }
+  }
+}
+
+// Close what the tour opened that the next target is not inside, innermost first.
+// With no target (the tour ends) everything it opened is closed. A popup the tour
+// cannot identify is left alone.
+function closeOpened(opened: Opened[], target: Element | null): void {
+  const keepInside: Element[] = target ? [target] : [];
+  for (let k = opened.length - 1; k >= 0; k--) {
+    const o = opened[k]!;
+    const live = o.container?.isConnected ?? false;
+    const holds = live && keepInside.some(t => o.container!.contains(t) || o.opener.contains(t));
+    if (holds) {
+      keepInside.push(o.opener);
+      continue;
+    }
+    if (live) {
+      if (isExpanded(o.opener)) (o.opener as HTMLElement).click();
+      else {
+        const at = (document.activeElement as HTMLElement | null) ?? document.body;
+        at.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      }
+    }
+    opened.splice(k, 1);
   }
 }
 
@@ -252,7 +406,7 @@ function injectThemeStyle(theme: ThemeOverrides): void {
 // spotlight sliding/scrolling from one element to the next, instead of the
 // overlay vanishing and rebuilding (which a new instance per step would cause).
 
-type StepAction = 'next' | 'prev' | 'skip';
+type StepAction = 'next' | 'prev' | 'skip' | 'reshow' | 'away';
 
 function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, c =>
@@ -318,22 +472,21 @@ function buildPopover(
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
 export async function playTour(opts: PlayerOptions): Promise<void> {
-  const { tour, anchorMeta = {}, theme, onComplete, onSkip, onStepChange, onUnavailable, navigate, waitForElement, applyContext } = opts;
+  const { tour, anchorMeta = {}, theme, onComplete, onSkip, onStepChange, onUnavailable, navigate, waitForElement, applyContext, isBusy } = opts;
 
   // Always inject — the stylesheet carries the polished defaults, and any theme
   // (provider theme < tour.theme) just overrides the CSS variables it sets.
   const mergedTheme: ThemeOverrides = { ...theme, ...(tour.theme ?? {}) };
   injectThemeStyle(mergedTheme);
+  const calm = reducedMotion();
 
   emit({ type: 'tour.started', tourId: tour.id });
 
-  // Count displayable steps upfront for the progress indicator.
-  // Floating steps (no anchorId) always count; anchored steps count even if
-  // the element isn't in DOM yet — we'll wait for it below.
-  const totalVisible = tour.steps.length;
-  let stepNumber = 0;
+  let skippedCount = 0;                // steps dropped because their target never came
   let shownCount = 0;                 // steps actually displayed
   const missingAnchors: string[] = []; // anchored steps whose target never resolved
+  const shown: number[] = [];          // indices shown, in order: what Back walks
+  const opened: Opened[] = [];         // what prepare clicks opened, still open
 
   // ── One persistent driver instance for the whole tour ──────────────────────
   // Reusing it lets driver.js animate the spotlight gliding between elements (and
@@ -345,6 +498,11 @@ export async function playTour(opts: PlayerOptions): Promise<void> {
     const resolve = currentResolve;
     currentResolve = null;
     resolve?.(action);
+  };
+  // ✕, Skip, Esc: end the tour, also while it is between steps (nothing awaited).
+  const requestExit = () => {
+    if (currentResolve) settle('skip');
+    teardown();
   };
 
   // driver.js handles PRESENTATIONAL steps. Created lazily and reused across
@@ -359,17 +517,20 @@ export async function playTour(opts: PlayerOptions): Promise<void> {
     if (driverObj) return driverObj;
     driverObj = driver({
       allowClose: true,
+      // A click on the dim must not end the tour; Esc is handled below.
+      overlayClickBehavior: () => undefined,
+      allowKeyboardControl: false,
       overlayColor: mergedTheme.overlayColor ?? '#0b1220',
       overlayOpacity: mergedTheme.overlayOpacity ?? 0.55,
       stagePadding: mergedTheme.stagePadding ?? 4,
       stageRadius: mergedTheme.stageRadius ?? 6,
-      animate: mergedTheme.animate ?? true,
-      smoothScroll: true,
+      animate: calm ? false : mergedTheme.animate ?? true,
+      smoothScroll: !calm,
       ...(mergedTheme.popoverClass ? { popoverClass: mergedTheme.popoverClass } : {}),
       onNextClick: () => settle('next'),
       onPrevClick: () => settle('prev'),
-      onCloseClick: () => settle('skip'),
-      onDestroyStarted: () => { settle('skip'); teardown(); },
+      onCloseClick: () => requestExit(),
+      onDestroyStarted: () => requestExit(),
       // Inject a visible "Skip tour" button alongside driver's ✕. We only build
       // the node here; the click is handled by a delegated document listener
       // (see below) because driver.js recreates the footer button nodes on every
@@ -403,11 +564,11 @@ export async function playTour(opts: PlayerOptions): Promise<void> {
     });
     return driverObj;
   };
-  let removeSkipDelegation: (() => void) | null = null;
+  const listeners: Array<() => void> = [];
   const teardown = () => {
     if (torn) return;
     torn = true;
-    removeSkipDelegation?.();
+    listeners.forEach(off => off());
     destroyDriver();
     teardownInteractiveOverlay();
     // Belt-and-suspenders: if driver left any DOM behind (stale instance, etc.),
@@ -416,19 +577,42 @@ export async function playTour(opts: PlayerOptions): Promise<void> {
     document.documentElement.classList.remove('driver-active', 'driver-fade');
     document.body.classList.remove('driver-active', 'driver-fade');
   };
+  const listen = <K extends keyof DocumentEventMap>(type: K, fn: (e: DocumentEventMap[K]) => void, capture = false) => {
+    document.addEventListener(type, fn, capture);
+    listeners.push(() => document.removeEventListener(type, fn, capture));
+  };
 
   // Delegated skip handler — survives driver recreating the button node. Capture
   // phase + stopPropagation so driver's own footer-click delegation never sees it.
-  const onSkipClick = (e: Event) => {
+  listen('click', (e: Event) => {
     const t = e.target as Element | null;
     if (!t || !t.closest?.('.driver-popover-skip-btn')) return;
     e.preventDefault();
     e.stopPropagation();
-    settle('skip'); // resolve the awaited step → loop runs teardown + onSkip
-    teardown();     // and force the overlay down regardless of driver state
-  };
-  document.addEventListener('click', onSkipClick, true);
-  removeSkipDelegation = () => document.removeEventListener('click', onSkipClick, true);
+    requestExit();
+  }, true);
+  // Esc ends the tour, unless it is closing a menu or dialog the app has open:
+  // then that closes, and a second Esc ends the tour.
+  // Counted before the app reacts: by the time the event bubbles up here, the app may
+  // already have closed its menu, and this Escape would end the tour too.
+  let popupsAtEscape = 0;
+  listen('keydown', (e: KeyboardEvent) => {
+    if (e.key === 'Escape') popupsAtEscape = openPopups().length;
+  }, true);
+  listen('keydown', (e: KeyboardEvent) => {
+    if (e.key !== 'Escape' || !e.isTrusted || popupsAtEscape) return;
+    requestExit();
+  });
+  // Keep the spotlight on its element when a panel inside the page scrolls.
+  let frame = 0;
+  listen('scroll', () => {
+    if (frame || !driverObj) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      const lit = document.querySelector('.driver-active-element');
+      if (!lit || isLaidOut(lit)) driverObj?.refresh();
+    });
+  }, true);
 
   const waitForAction = () => new Promise<StepAction>(resolve => { currentResolve = resolve; });
 
@@ -448,27 +632,39 @@ export async function playTour(opts: PlayerOptions): Promise<void> {
   };
   let currentRoute: string | undefined; // last route we navigated to
 
+  const stopped = () => torn;
+  const exited = (at: number) => {
+    closeOpened(opened, null);
+    emit({ type: 'tour.skipped', tourId: tour.id, stepIndex: at });
+    teardown();
+    onSkip?.(at);
+  };
+
   // Restore the app mode this tour was recorded in (experience, flags, …) BEFORE
   // anything navigates or renders — host-owned semantics, idempotent, may await a
   // transition animation. A tour recorded in the old experience thus replays there.
   if (applyContext && tour.context) await applyContext(tour.context as Record<string, unknown>);
 
-  // Index-controlled so a step can send us BACK (presentational steps only).
   let i = 0;
+  let reshow = false; // the same step again, now that its late target arrived
   while (i < tour.steps.length) {
     const step = tour.steps[i];
     if (!step) { i++; continue; }
+    if (torn) return exited(i);
 
     // ── 1. Ensure we're on the right page, then run click/wait prepare ─────
-    // Navigate only when the target route differs from where we are (so same-page
-    // Back is instant — no redundant navigate/300ms wait).
     const wantRoute = routeForStep(i);
+    let navigated = false;
     if (wantRoute && wantRoute !== currentRoute) {
       if (navigate) await navigate(wantRoute);
       currentRoute = wantRoute;
+      navigated = true;
       await waitMs(300); // let React commit the new route before resolving the target
     }
-    await runPrepare(step, anchorMeta, waitForElement);
+    if (torn) return exited(i);
+    if (!reshow) await runPrepare(step, anchorMeta, waitForElement, opened, stopped);
+    reshow = false;
+    if (torn) return exited(i);
 
     // ── 2 & 3. Resolve the element to show ─────────────────────────────────
     // Fast path: if the target is already rendered, show on it immediately (no
@@ -476,66 +672,58 @@ export async function playTour(opts: PlayerOptions): Promise<void> {
     // "section" — data is coming there) and remember to SNAP onto the exact
     // element once it appears. Only when neither is available do we wait.
     const locator = step.anchorId ? decodeLocator(step.anchorId) : null;
+    const findTarget = () => (step.anchorId ? resolveNow(step.anchorId) : null);
     let element: Element | undefined;
     let renderFallback = false;
     let pendingTarget: TourLocator | null = null; // target still loading → snap when ready
     if (step.anchorId) {
-      const hadNav = step.prepare?.some(a => a.action === 'navigate') ?? false;
+      const hadNav = navigated || (step.prepare?.some(a => a.action === 'navigate') ?? false);
       // After an interactive step the user just triggered something that often
-      // renders the next target async — wait generously rather than skip it.
+      // renders the next target async — wait longer rather than skip it.
       const prevInteractive = i > 0 && tour.steps[i - 1]?.advance === 'interaction';
-      const timeout = hadNav || prevInteractive ? 8000 : 2000;
+      const timeout = hadNav || prevInteractive ? WAIT_AFTER_NAV_MS : WAIT_MS;
 
       const isInteractiveStep = step.advance === 'interaction';
-      // A step with fallback content is ALWAYS anchorless when its target is
-      // missing — it renders as a centered modal (never anchored to a section).
       const hasFallback = !!(step.image || step.fallbackBody);
-      // Fallback steps fall back FAST — don't make the user wait out the full
-      // resolve window on a genuinely-missing target; the centered card is graceful.
-      const resolveTimeout = hasFallback ? Math.min(timeout, 1500) : timeout;
 
-      let el = resolveNow(step.anchorId); // a) already rendered?
-      // Present but not laid out yet (loading / display:none / zero box) → treat as
-      // "not ready" so we wait below instead of rendering at the top-left corner.
+      let el = findTarget(); // a) already rendered?
       if (el && !isLaidOut(el)) el = null;
       if (!el && !isInteractiveStep && !hasFallback && locator?.xpath) {
         // b) (presentational, no-fallback only) loading → point at the nearest
-        // present section, snap to the target later. Interaction steps must wait
-        // for the REAL target; fallback steps go straight to a centered modal.
+        // present section, snap to the target later.
         const section = nearestRenderedAncestor(locator.xpath);
         if (section) { el = section; pendingTarget = locator; }
       }
       if (!el) {
-        // c) nothing to point at yet → wait for the target to render.
-        if (locator) await waitForLocator(locator, resolveTimeout);
-        else if (waitForElement) await waitForElement(`[data-tour="${CSS.escape(step.anchorId)}"]`, resolveTimeout);
-        else await waitForAnchor(step.anchorId, resolveTimeout);
-        el = resolveAnchor(step.anchorId, anchorMeta, tour.id, i);
-        // It may have just appeared but not be laid out yet → wait for a real box.
-        // Only then is it safe to show; otherwise treat as missing (skip/fallback).
-        if (el && !isLaidOut(el)) {
-          const visible = await waitForVisible(el, resolveTimeout);
-          if (!visible) el = null;
-        }
+        // c) wait for the target, once, for as long as the app is still loading.
+        const found = await waitForTarget(findTarget, timeout, isBusy, stopped);
+        if (torn) return exited(i);
+        el = found ?? resolveAnchor(step.anchorId, anchorMeta, tour.id, i);
+        if (el && !isLaidOut(el)) el = null;
       }
       if (!el) {
         // Target missing. If the step carries fallback content (alt text and/or
         // an image), render a centered card so the tour still teaches; else skip.
         missingAnchors.push(step.anchorId);
-        if (step.image || step.fallbackBody) renderFallback = true;
-        else { i++; continue; }
+        if (hasFallback) renderFallback = true;
+        else { skippedCount++; i++; continue; }
       } else {
         element = el;
       }
     }
+    closeOpened(opened, element ?? null);
 
-    stepNumber = i + 1;
+    if (shown[shown.length - 1] !== i) shown.push(i);
+    const stepNumber = shown.length;
+    const totalVisible = Math.max(stepNumber, tour.steps.length - skippedCount);
     const isLast = i === tour.steps.length - 1;
     const nextTitle = tour.steps[i + 1]?.title;
-    const interactive = step.advance === 'interaction' && !!element && !renderFallback;
-    // Back only when this step AND the previous one are presentational — never
-    // re-enter a completed interaction step (re-arming its gate could trap the user).
-    const showBack = !interactive && i > 0 && tour.steps[i - 1]?.advance !== 'interaction';
+    // a step that waits on the page itself (open one of yours) has nothing to point at
+    const interactive = step.advance === 'interaction' && !renderFallback && (!!element || !step.anchorId);
+    // Back only when this step AND the previous shown one are presentational —
+    // never re-enter a completed interaction step (re-arming its gate could trap the user).
+    const prevShown = shown[shown.length - 2];
+    const showBack = !interactive && prevShown !== undefined && tour.steps[prevShown]?.advance !== 'interaction';
 
     // ── 4. Emit telemetry + notify step change ─────────────────────────────
     onStepChange?.(i);
@@ -545,59 +733,119 @@ export async function playTour(opts: PlayerOptions): Promise<void> {
     emit(viewedEvent);
 
     // ── 5. Show the step and wait for the user's action ───────────────────
-    // When we're pointing at a loading section, watch for the exact target and
-    // SNAP onto it once it renders (the overlay slides over). `active` guards
-    // against snapping after the step has already advanced.
     let action: StepAction;
-    const watchAndSnap = (apply: (target: Element) => void): (() => void) | undefined => {
-      if (!pendingTarget) return undefined;
+    const watchers: Array<() => void> = [];
+    const watch = (fn: () => void, ms: number) => { const t = setInterval(fn, ms); watchers.push(() => clearInterval(t)); };
+    const watchAndSnap = (apply: (target: Element) => void) => {
+      if (!pendingTarget) return;
       let active = true;
+      watchers.push(() => { active = false; });
       void waitForLocator(pendingTarget, 8000).then(async target => {
         if (!target || !active || torn) return;
-        // Snap only once the target is actually laid out — otherwise we'd slide
-        // the overlay onto a zero-box element (top-left corner).
         if (!isLaidOut(target)) {
           const visible = await waitForVisible(target, 8000);
           if (!visible || !active || torn) return;
         }
         apply(target);
       });
-      return () => { active = false; };
     };
+    // Leaving the step's page pauses the tour, unless it is onto the next step's page.
+    const stepPath = window.location.pathname + window.location.search;
+    const stepPathname = window.location.pathname;
+    const nextRoute = i + 1 < tour.steps.length ? routeForStep(i + 1) : undefined;
+    watch(() => {
+      const here = window.location.pathname;
+      if (here === stepPathname || !currentResolve) return;
+      settle(!interactive && nextRoute && routeMatches(nextRoute, here) ? 'next' : 'away');
+    }, 400);
+    // A fallback card whose target turns up later moves onto it.
+    if (renderFallback && step.anchorId) {
+      let active = true;
+      watchers.push(() => { active = false; });
+      void waitForTarget(findTarget, LATE_TARGET_MS, undefined, () => !active || torn).then(target => {
+        if (target && active && !torn) { reshow = true; settle('reshow'); }
+      });
+    }
 
     if (interactive) {
-      // Hand off from the presentational driver to our own interactive renderer
-      // (own non-blocking spotlight + tooltip + signal-based advance).
+      const stepPromise = showInteractiveStep({
+        element: element ?? document.body, step, stepNumber, totalVisible, theme: mergedTheme, nextTitle,
+        resolveTarget: findTarget, onExit: requestExit, calm,
+      });
+      // The interactive overlay is up before driver goes, so the dim never drops out.
       destroyDriver();
       shownCount++;
-      const stopSnap = watchAndSnap(target => repointInteractiveOverlay(target));
-      action = await showInteractiveStep({ element: element!, step, stepNumber, totalVisible, theme: mergedTheme, nextTitle });
-      stopSnap?.();
+      watchAndSnap(target => repointInteractiveOverlay(target));
+      // A stray click closed what the step points into: open it again, and follow it.
+      let reopening = false;
+      watch(() => {
+        if (element?.isConnected || reopening) return;
+        const again = findTarget();
+        if (again && isLaidOut(again)) {
+          element = again;
+          repointInteractiveOverlay(again);
+          return;
+        }
+        reopening = true;
+        void runPrepare(step, anchorMeta, waitForElement, opened, stopped).then(() => { reopening = false; });
+      }, 400);
+      action = await Promise.race([stepPromise, waitForAction()]);
     } else {
       // Presentational, floating (no target), or fallback (target missing) →
       // a driver.js popover; with no element it renders as a centered card.
-      // Leaving interactive mode → remove the interactive overlay (driver takes over).
-      teardownInteractiveOverlay();
       const centered = !element; // floating step or fallback → centered "slide"
       const popover = buildPopover(step, stepNumber, totalVisible, isLast, { centered, fallback: renderFallback, nextTitle, showBack });
       getDriver().highlight({ ...(element ? { element } : {}), popover });
+      // Driver's dim is up before the interactive one fades, so the dim never drops out.
+      teardownInteractiveOverlay();
       shownCount++;
-      const stopSnap = watchAndSnap(target => getDriver().highlight({ element: target, popover }));
+      watchAndSnap(target => { element = target; getDriver().highlight({ element: target, popover }); });
+      // The page re-rendered the element: follow the new one.
+      if (element) {
+        let centred = false;
+        watch(() => {
+          if (element?.isConnected && isLaidOut(element)) return;
+          const again = findTarget();
+          if (again && isLaidOut(again)) {
+            element = again;
+            centred = false;
+            getDriver().highlight({ element: again, popover });
+          } else if (!centred) {
+            // The target is gone for a moment: the card waits in the middle, never in a corner.
+            centred = true;
+            getDriver().highlight({ popover });
+          }
+        }, 250);
+      }
       action = await waitForAction();
-      stopSnap?.();
     }
+    watchers.forEach(stop => stop());
+    currentResolve = null;
 
-    if (action === 'skip') {
-      emit({ type: 'tour.skipped', tourId: tour.id, stepIndex: i });
-      teardown();
-      onSkip?.(i);
-      return;
+    if (action === 'skip' || torn) return exited(i);
+    if (action === 'reshow') continue;
+    if (action === 'away') {
+      destroyDriver();
+      teardownInteractiveOverlay();
+      const choice = await new Promise<'resume' | 'back' | 'end'>(resolve => {
+        let remove = () => undefined as void;
+        const back = setInterval(() => { if (window.location.pathname === stepPathname || torn) done('back'); }, 400);
+        function done(c: 'resume' | 'back' | 'end'): void { clearInterval(back); remove(); resolve(c); }
+        remove = showAwayChip(() => done('resume'), () => done('end'));
+        listeners.push(() => done('end'));
+      });
+      if (choice === 'end' || torn) return exited(i);
+      if (choice === 'resume' && navigate) await navigate(stepPath);
+      await waitMs(300);
+      continue;
     }
     if (action === 'prev') {
-      i = Math.max(0, i - 1); // Back — re-show the previous (presentational) step
+      shown.pop();
+      i = shown.pop() ?? 0; // Back — the previous step that was actually shown
       continue;
     }
     if (isLast) {
+      closeOpened(opened, null);
       emit({ type: 'tour.completed', tourId: tour.id });
       teardown();
       onComplete?.();
@@ -607,6 +855,7 @@ export async function playTour(opts: PlayerOptions): Promise<void> {
   }
 
   // Loop finished without the user skipping/completing mid-way.
+  closeOpened(opened, null);
   teardown();
   if (shownCount === 0) {
     // Every anchored step's target was missing — nothing was shown. Do NOT

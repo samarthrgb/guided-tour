@@ -1,6 +1,6 @@
 {
   "name": "@guided-tour-s4marth/core",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Framework-light guided tour runtime",
   "license": "MIT",
   "author": "DataGenie",
@@ -34,6 +34,7 @@
   },
   "devDependencies": {
     "@types/semver": "^7.5.8",
+    "jsdom": "^25.0.1",
     "typescript": "^5.7.2",
     "vitest": "^2.1.8"
   }

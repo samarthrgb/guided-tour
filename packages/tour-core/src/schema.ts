@@ -25,13 +25,24 @@ export const InteractionAction = z.discriminatedUnion('action', [
 // Completion signal(s) for an interactive step — it advances when ANY match.
 export const StepGate = z.object({
   // a URL query param appears/changes (e.g. "datasetId"), or the path matches a substring
-  route: z.object({ param: z.string().optional(), match: z.string().optional() }).optional(),
+  route: z
+    .object({
+      param: z.string().optional(),
+      match: z.string().optional(),
+      // an address like /briefs/$briefId (a `$name` is any one segment), and those
+      // addresses that look like it but are not it (/briefs/new)
+      pattern: z.string().optional(),
+      not: z.array(z.string()).optional(),
+    })
+    .optional(),
   // the user clicks the highlighted target
   click: z.boolean().optional(),
   // an element (encoded locator) appears — e.g. results finished loading
   appear: z.string().optional(),
   // optional auto-advance after N ms (a time-based fallback)
   timeoutMs: z.number().optional(),
+  // the person types into the target: a Next button advances once it has a value
+  input: z.boolean().optional(),
 });
 
 export const Step = z.object({
@@ -49,8 +60,8 @@ export const Step = z.object({
   // something (the `gate`); the overlay becomes non-blocking so they can operate the UI.
   advance: z.enum(['button', 'interaction']).optional(),
   gate: StepGate.optional(),
-  // For interaction steps: show a "Skip" that advances WITHOUT doing the action
-  // (does not abandon the tour). Default true.
+  // For interaction steps: show "Skip step", which advances WITHOUT doing the
+  // action (does not abandon the tour). Default true.
   allowSkip: z.boolean().optional(),
   // Optional image (URL or data URI) shown when the step renders as a centered
   // card — i.e. a floating/modal step (a "slide") or a fallback (see below).
